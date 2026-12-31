@@ -1,0 +1,137 @@
+name: 🚀 RAY Windows RDP + Colab T4 GPU
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 360
+
+    steps:
+    - name: ⚙️ Configure Windows RDP
+      shell: pwsh
+      run: |
+        Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0
+        Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+        $password = ConvertTo-SecureString "RayRdp2026!@#" -AsPlainText -Force
+        Set-LocalUser -Name "runneradmin" -Password $password
+        Enable-LocalUser -Name "runneradmin"
+
+    - name: ⬇️ Install Tailscale
+      shell: pwsh
+      run: |
+        Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe" -OutFile tailscale.exe
+        Start-Process .\tailscale.exe -ArgumentList "/quiet" -Wait
+
+        $ts = "C:\Program Files\Tailscale\tailscale.exe"
+        & $ts up --authkey="${{ secrets.TAILSCALE_AUTH_KEY }}" --accept-routes
+
+        Start-Sleep 5
+        $ip = (& $ts ip -4).Trim()
+
+        "RDP IP: $ip" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+        "Username: runneradmin" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+        "Password: RayRdp2026!@#" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+
+    - name: 🧠 Connect to Colab Tesla T4
+      shell: pwsh
+      env:
+        GPU_URL: "https://playhouse-seizing-reprocess.ngrok-free.dev"
+        GPU_KEY: "dDoIhfHwSiGKEZNs_x2E7hXvP46IyEbwG3YyRwHaYIU"
+      run: |
+        $headers = @{
+          "x-api-key" = $env:GPU_KEY
+          "ngrok-skip-browser-warning" = "true"
+        }
+
+        $url = $env:GPU_URL.TrimEnd('/')
+
+        try {
+          $gpu = Invoke-RestMethod -Uri "$url/" -Headers $headers -TimeoutSec 30
+          Write-Host "COLAB CONECTADO"
+          Write-Host "GPU: $($gpu.gpu)"
+
+          $test = Invoke-RestMethod -Uri "$url/calculate" -Headers $headers -TimeoutSec 120
+          Write-Host "PRUEBA GPU: $($test.status)"
+          Write-Host "DISPOSITIVO: $($test.device)"
+          Write-Host "CALCULADO EN GPU: $($test.calculated_on_gpu)"
+
+          "Colab GPU: $($gpu.gpu)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "GPU test: $($test.status)" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+        }
+        catch {
+          Write-Host "ERROR DE CONEXION GPU: $($_.Exception.Message)"
+          throw
+        }
+
+    - name: 📡 RAY GPU Bridge - Local API
+      shell: pwsh
+      env:
+        GPU_URL: "https://playhouse-seizing-reprocess.ngrok-free.dev"
+        GPU_KEY: "dDoIhfHwSiGKEZNs_x2E7hXvP46IyEbwG3YyRwHaYIU"
+      run: |
+        @'
+        $listener = [System.Net.HttpListener]::new()
+        $listener.Prefixes.Add("http://127.0.0.1:8766/")
+        $listener.Start()
+
+        Write-Host "RAY GPU BRIDGE ACTIVO EN 8766"
+
+        while ($listener.IsListening) {
+          $context = $listener.GetContext()
+          try {
+            $path = $context.Request.Url.AbsolutePath.Trim('/')
+            $headers = @{
+              "x-api-key" = $env:GPU_KEY
+              "ngrok-skip-browser-warning" = "true"
+            }
+
+            if ($path -notin @("gpu", "calculate")) {
+              $context.Response.StatusCode = 404
+              $data = @{error="Usa /gpu o /calculate"} | ConvertTo-Json
+            }
+            else {
+              $remotePath = if ($path -eq "gpu") { "/" } else { "/calculate" }
+              $result = Invoke-RestMethod -Uri "$($env:GPU_URL.TrimEnd('/'))$remotePath" -Headers $headers -TimeoutSec 120
+              $context.Response.StatusCode = 200
+              $data = $result | ConvertTo-Json -Depth 10
+            }
+
+            $bytes = [Text.Encoding]::UTF8.GetBytes($data)
+            $context.Response.ContentType = "application/json"
+            $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+          }
+          catch {
+            $context.Response.StatusCode = 502
+            $bytes = [Text.Encoding]::UTF8.GetBytes((@{error=$_.Exception.Message} | ConvertTo-Json))
+            $context.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+          }
+          finally {
+            $context.Response.Close()
+          }
+        }
+        '@ | Set-Content "$env:TEMP\ray-gpu-bridge.ps1"
+
+        Start-Process pwsh -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$env:TEMP\ray-gpu-bridge.ps1`"" -WindowStyle Hidden
+        Start-Sleep 3
+
+        try {
+          $check = Invoke-RestMethod "http://127.0.0.1:8766/gpu"
+          Write-Host "BRIDGE LOCAL: ACTIVO"
+          Write-Host "GPU REMOTA: $($check.gpu)"
+        }
+        catch {
+          throw "El puente local no pudo conectarse: $($_.Exception.Message)"
+        }
+
+    - name: ⏳ Keep RDP Active
+      shell: pwsh
+      run: |
+        for ($i = 1; $i -le 350; $i++) {
+          Start-Sleep -Seconds 60
+          if ($i % 10 -eq 0) {
+            Write-Host "RDP + RAY GPU ACTIVO: $i / 350 minutos"
+          }
+        }
